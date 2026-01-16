@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Panorama GP Finder</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Arial, sans-serif; margin: 20px; }
+    .row { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+    .card { border: 1px solid #ccc; border-radius: 8px; padding: 12px; }
+    .muted { color: #666; }
+    table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+    th, td { border: 1px solid #ddd; padding: 8px; vertical-align: top; }
+    th { background: #f6f6f6; text-align: left; }
+    code { background: #f3f3f3; padding: 2px 4px; border-radius: 4px; }
+    .ok { color: #0b6; }
+    .warn { color: #b60; }
+    .err { color: #b00; }
+    button { padding: 8px 10px; }
+    input[type="checkbox"] { transform: translateY(1px); }
+    .small { font-size: 0.92rem; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+  </style>
+</head>
+<body>
+  <h2>Panorama GlobalProtect Finder</h2>
+
+  <div class="card">
+    <div class="row">
+      <div>
+        <input id="file" type="file" accept=".xml,text/xml,application/xml" />
+        <div class="muted small">Select a Panorama exported configuration XML. Parsed locally; nothing is uploaded.</div>
+      </div>
+    </div>
+
+    <div class="row small">
+      <label><input id="includeStacks" type="checkbox" checked /> Include template-stacks</label>
+      <label><input id="includeUnnamed" type="checkbox" /> Include “node-only” matches (no named portal/gateway entries)</label>
+      <label><input id="showXPaths" type="checkbox" /> Show pseudo-XPaths</label>
+    </div>
+
+    <div class="row">
+      <button id="run" disabled>Scan</button>
+      <button id="dlCsv" disabled>Download CSV</button>
+      <button id="dlJson" disabled>Download JSON</button>
+      <span id="status" class="muted small"></span>
+    </div>
+  </div>
+
+  <div id="results"></div>
+
+<script>
+(() => {
+  const PORTAL_CONTAINER_NAMES = new Set(["global-protect-portal", "portal"]);
+  const GATEWAY_CONTAINER_NAMES = new Set(["global-protect-gateway", "gateway"]);
+
+  const $file = document.getElementById("file");
+  const $run = document.getElementById("run");
+  const $includeStacks = document.getElementById("includeStacks");
+  const $includeUnnamed = document.getElementById("includeUnnamed");
+  const $showXPaths = document.getElementById("showXPaths");
+  const $dlCsv = document.getElementById("dlCsv");
+  const $dlJson = document.getElementById("dlJson");
+  const $status = document.getElementById("status");
+  const $results = document.getElementById("results");
+
+  let lastFindings = [];
+  let loadedXmlText = null;
+  let loadedXmlFilename = null;
+
+  function localName(node) {
+    return node.localName || (node.nodeName ? node.nodeName.split(":").pop() : "");
+  }
+
+  function xpathAll(ctxNode, xpathExpr) {
+    const doc = ctxNode.nodeType === 9 ? ctxNode : ctxNode.ownerDocument;
+    const out = [];
+    const res = doc.evaluate(xpathExpr, ctxNode, null, XPathResult.ORDERED_NODE_ITERATOR_TYPE, null);
+    let n;
+    while ((n = res.iterateNext())) out.push(n);
+    return out;
+  }
+
+  function textContentTrim(n) {
+    return (n && n.textContent ? n.textContent.trim() : "");
+  }
+
+  function uniqSorted(arr) {
+    return Array.from(new Set(arr)).sort((a,b) => a.localeCompare(b));
+  }
+
+  function setStatus(msg, cls="muted") {
+    $status.className = `small ${cls}`;
+    $status.textContent = msg;
+  }
+
+  function findingDetails(f) {
+    const portals = (f.portals || []).join(", ");
+    const gateways = (f.gateways || []).join(", ");
+    const parts = [];
+    if (portals) parts.push(`portals=${portals}`);
+    if (gateways) parts.push(`gateways=${gateways}`);
+    if (!parts.length) parts.push("(portal/gateway node(s) present; no named entries found)");
+    return parts.join(" ");
+  }
+
+  function downloadText(filename, text, mime) {
+    const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  function toCsv(findings) {
+    const header = ["container_type","container_name","template_stacks","has_portal","has_gateway","firewalls","portals","gateways","xpaths"];
+    const lines = [header.join(",")];
+    for (const f of findings) {
+      const row = [
+        f.container_type,
+        f.container_name,
+        (f.template_stacks || []).join("|"),
+        String(!!f.has_portal),
+        String(!!f.has_gateway),
+        (f.firewalls || []).join("|"),
+        (f.portals || []).join("|"),
+        (f.gateways || []).join("|"),
+        (f.xpaths || []).join(" | ")
+      ].map(v => `"${String(v).replaceAll('"','""')}"`);
+      lines.push(row.join(","));
+    }
+    return lines.join("\n");
+  }
+
+  function buildDeviceNameMap(doc) {
+    const map = new Map();
+
+    // Common: /config/mgt-config/devices/entry[@name="SERIAL"]/hostname
+    const deviceEntries = xpathAll(doc, "//*[local-name()='mgt-config']//*[local-name()='devices']/*[local-name()='entry']");
+    for (const e of deviceEntries) {
+      const serial = e.getAttribute("name");
+      if (!serial) continue;
+
+      const candidates = [
+        ...xpathAll(e, "./*[local-name()='hostname']"),
+        ...xpathAll(e, "./*[local-name()='device-name']"),
+        ...xpathAll(e, "./*[local-name()='devicename']"),
+        ...xpathAll(e, "./*[local-name()='name']"),
+      ].map(textContentTrim).filter(Boolean);
+
+      if (candidates.length) map.set(serial, candidates[0]);
+    }
+
+    // Some exports embed serial->hostname elsewhere. If needed later, add additional heuristics here.
+    return map;
+  }
+
+  function extractStackDevices(stackEntryNode) {
+    const serials = [];
+
+    // devices/member
+    for (const m of xpathAll(stackEntryNode, "./*[local-name()='devices']/*[local-name()='member']")) {
+      const s = textContentTrim(m);
+      if (s) serials.push(s);
+    }
+
+    // devices/entry[@name]
+    for (const e of xpathAll(stackEntryNode, "./*[local-name()='devices']/*[local-name()='entry']")) {
+      const s = e.getAttribute("name");
+      if (s) serials.push(s);
+    }
+
+    return uniqSorted(serials);
+  }
+
+  function extractGpFromContainer(containerEntryNode, prefixPseudo) {
+    const portals = [];
+    const gateways = [];
+    const xpaths = [];
+
+    const gpNodes = xpathAll(containerEntryNode, ".//*[local-name()='global-protect']");
+    if (!gpNodes.length) return { has_portal:false, has_gateway:false, portals:[], gateways:[], xpaths:[] };
+
+    for (const gp of gpNodes) {
+      const children = Array.from(gp.childNodes).filter(n => n.nodeType === 1);
+      for (const child of children) {
+        const ln = localName(child);
+
+        if (PORTAL_CONTAINER_NAMES.has(ln)) {
+          const entries = Array.from(child.childNodes).filter(n => n.nodeType === 1 && localName(n) === "entry");
+          if (entries.length) {
+            for (const e of entries) {
+              const name = e.getAttribute("name");
+              if (name) {
+                portals.push(name);
+                xpaths.push(`${prefixPseudo}//global-protect/${ln}/entry[@name='${name}']`);
+              }
+            }
+          } else {
+            xpaths.push(`${prefixPseudo}//global-protect/${ln}`);
+          }
+        }
+
+        if (GATEWAY_CONTAINER_NAMES.has(ln)) {
+          const entries = Array.from(child.childNodes).filter(n => n.nodeType === 1 && localName(n) === "entry");
+          if (entries.length) {
+            for (const e of entries) {
+              const name = e.getAttribute("name");
+              if (name) {
+                gateways.push(name);
+                xpaths.push(`${prefixPseudo}//global-protect/${ln}/entry[@name='${name}']`);
+              }
+            }
+          } else {
+            xpaths.push(`${prefixPseudo}//global-protect/${ln}`);
+          }
+        }
+      }
+    }
+
+    const p = uniqSorted(portals);
+    const g = uniqSorted(gateways);
+    const xp = uniqSorted(xpaths);
+
+    const hasP = xp.some(s => {
+      const part = (s.split("//global-protect/")[1] || "").split("/")[0];
+      return PORTAL_CONTAINER_NAMES.has(part);
+    });
+
+    const hasG = xp.some(s => {
+      const part = (s.split("//global-protect/")[1] || "").split("/")[0];
+      return GATEWAY_CONTAINER_NAMES.has(part);
+    });
+
+    return { has_portal: hasP, has_gateway: hasG, portals: p, gateways: g, xpaths: xp };
+  }
+
+  function scanXml(xmlText, opts) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(xmlText, "application/xml");
+    const parseErr = doc.querySelector("parsererror");
+    if (parseErr) {
+      throw new Error("XML parse error: " + parseErr.textContent.trim().slice(0, 300));
+    }
+
+    const deviceNameMap = buildDeviceNameMap(doc);
+
+    // Build template-stack membership maps:
+    // - memberToStacks: templateName -> [stackName...]
+    // - stackToFirewalls: stackName -> [firewall serials...]
+    // Also build templateToFirewalls from device entries when available.
+    const memberToStacks = new Map();
+    const stackToFirewalls = new Map();
+    const templateToFirewalls = new Map();
+
+    // 1) Stack membership + any explicit stack device lists (if present)
+    const allStackEntriesForMap = xpathAll(doc, "//*[local-name()='template-stack']/*[local-name()='entry']");
+    for (const s of allStackEntriesForMap) {
+      const stackName = s.getAttribute("name") || "(unnamed)";
+      const members = xpathAll(s, "./*[local-name()='templates']/*[local-name()='member']")
+        .map(textContentTrim).filter(Boolean);
+
+      for (const m of members) {
+        if (!memberToStacks.has(m)) memberToStacks.set(m, []);
+        memberToStacks.get(m).push(stackName);
+      }
+
+      // Some exports include stack->devices directly under the stack entry.
+      const stackSerials = extractStackDevices(s);
+      if (stackSerials.length) stackToFirewalls.set(stackName, uniqSorted(stackSerials));
+    }
+
+    // De-dup and sort member->stacks lists
+    for (const [k, v] of memberToStacks.entries()) memberToStacks.set(k, uniqSorted(v));
+
+    // 2) Device entries often carry the authoritative assignment of template-stack/template.
+    // Build stack->serials and template->serials from mgt-config/devices when present.
+    const devEntries = xpathAll(doc, "//*[local-name()='mgt-config']//*[local-name()='devices']/*[local-name()='entry']");
+    for (const de of devEntries) {
+      const serial = de.getAttribute("name");
+      if (!serial) continue;
+
+      // Prefer the common path: deviceconfig/system/panorama/template-stack
+      let stackNodes = xpathAll(de, ".//*[local-name()='deviceconfig']//*[local-name()='system']//*[local-name()='panorama']//*[local-name()='template-stack']");
+      if (!stackNodes.length) stackNodes = xpathAll(de, ".//*[local-name()='template-stack']");
+      const stackNames = uniqSorted(stackNodes.map(textContentTrim).filter(Boolean));
+
+      for (const st of stackNames) {
+        if (!stackToFirewalls.has(st)) stackToFirewalls.set(st, []);
+        stackToFirewalls.get(st).push(serial);
+      }
+
+      // Prefer common path: deviceconfig/system/panorama/template
+      let tmplNodes = xpathAll(de, ".//*[local-name()='deviceconfig']//*[local-name()='system']//*[local-name()='panorama']//*[local-name()='template']");
+      if (!tmplNodes.length) tmplNodes = xpathAll(de, ".//*[local-name()='template']");
+      // Heuristic: only take leaf-ish template text values
+      const tmplNames = uniqSorted(
+        tmplNodes
+          .filter(n => n.childNodes.length === 1) // just a text node
+          .map(textContentTrim)
+          .filter(Boolean)
+      );
+
+      for (const tn of tmplNames) {
+        if (!templateToFirewalls.has(tn)) templateToFirewalls.set(tn, []);
+        templateToFirewalls.get(tn).push(serial);
+      }
+    }
+
+    // Finalize stack->serial lists (de-dup)
+    for (const [k, v] of stackToFirewalls.entries()) stackToFirewalls.set(k, uniqSorted(v));
+    for (const [k, v] of templateToFirewalls.entries()) templateToFirewalls.set(k, uniqSorted(v));
+
+    // Templates: //template/entry
+    const templateEntries = xpathAll(doc, "//*[local-name()='template']/*[local-name()='entry']");
+    const templateFindings = [];
+    const templateMap = new Map(); // name -> (full template GP info, even if suppressed)
+
+    for (const t of templateEntries) {
+      const name = t.getAttribute("name") || "(unnamed)";
+      const prefix = `/config/.../template/entry[@name='${name}']`;
+      const gp = extractGpFromContainer(t, prefix);
+
+      const hasNamed = (gp.portals.length || gp.gateways.length);
+      const include = opts.includeUnnamed ? (gp.has_portal || gp.has_gateway) : hasNamed;
+
+      const full = {
+        container_type: "template",
+        container_name: name,
+        has_portal: gp.has_portal,
+        has_gateway: gp.has_gateway,
+        portals: gp.portals,
+        gateways: gp.gateways,
+        xpaths: gp.xpaths,
+        template_stacks: memberToStacks.get(name) || [],
+        firewalls: uniqSorted([
+          ...(templateToFirewalls.get(name) || []),
+          ...((memberToStacks.get(name) || []).flatMap(st => (stackToFirewalls.get(st) || [])))
+        ])
+      };
+      templateMap.set(name, full);
+
+      if (include) templateFindings.push(full);
+    }
+
+    const findings = [...templateFindings];
+
+    if (opts.includeStacks) {
+      const stackEntries = xpathAll(doc, "//*[local-name()='template-stack']/*[local-name()='entry']");
+      for (const s of stackEntries) {
+        const stackName = s.getAttribute("name") || "(unnamed)";
+
+        // 1) Direct GP inside the stack entry subtree (PAN-OS 10.x often stores config here)
+        const stackPrefix = `/config/.../template-stack/entry[@name='${stackName}']`;
+        const direct = extractGpFromContainer(s, stackPrefix);
+
+        // 2) Member templates
+        const members = xpathAll(s, "./*[local-name()='templates']/*[local-name()='member']")
+          .map(textContentTrim).filter(Boolean);
+
+        // Devices assigned to this stack (serials), then resolve to hostnames when possible
+        const explicitStackSerials = extractStackDevices(s);
+        const assignedStackSerials = (stackToFirewalls.get(stackName) || []);
+        const stackFirewalls = uniqSorted([ ...explicitStackSerials, ...assignedStackSerials ]); // SERIALS
+
+        const portals = [...(direct.portals || [])];
+        const gateways = [...(direct.gateways || [])];
+        const xpaths = opts.showXPaths ? [...(direct.xpaths || [])] : [];
+
+        for (const m of members) {
+          const tf = templateMap.get(m);
+          if (!tf) continue;
+          for (const p of (tf.portals || [])) portals.push(p);
+          for (const g of (tf.gateways || [])) gateways.push(g);
+
+          if (opts.showXPaths) {
+            for (const xp of (tf.xpaths || [])) xpaths.push(`(member ${m}) ${xp}`);
+          }
+        }
+
+        const pU = uniqSorted(portals);
+        const gU = uniqSorted(gateways);
+
+        const hasNamed = (pU.length || gU.length);
+        const hasAny = (direct.has_portal || direct.has_gateway || hasNamed);
+
+        if (!opts.includeUnnamed && !hasNamed) continue;
+        if (opts.includeUnnamed && !hasAny) continue;
+
+        findings.push({
+          container_type: "template-stack",
+          container_name: stackName,
+          has_portal: pU.length > 0 || !!direct.has_portal,
+          has_gateway: gU.length > 0 || !!direct.has_gateway,
+          portals: pU,
+          gateways: gU,
+          xpaths: opts.showXPaths ? uniqSorted(xpaths) : [],
+          template_stacks: [],
+          firewalls: stackFirewalls
+        });
+      }
+    }
+
+    findings.sort((a,b) => {
+      const k1 = (a.container_type + ":" + a.container_name).toLowerCase();
+      const k2 = (b.container_type + ":" + b.container_name).toLowerCase();
+      return k1.localeCompare(k2);
+    });
+
+    return findings;
+  }
+
+  function render(findings, opts) {
+    $results.innerHTML = "";
+    if (!findings.length) {
+      $results.innerHTML = `<div class="card">
+        <div class="warn">No matching GlobalProtect portal/gateway entries found.</div>
+        <div class="muted small">If you expected results, enable “Include node-only matches” and re-scan to see where GP nodes exist without named entries.</div>
+      </div>`;
+      return;
+    }
+
+    const rows = findings.map(f => {
+      const details = findingDetails(f);
+      const fw = (f.firewalls || []).join(", ");
+      const showXp = opts.showXPaths && (f.xpaths || []).length;
+      const xpHtml = showXp ? `<div class="small muted mono" style="margin-top:6px; white-space:pre-wrap;">${(f.xpaths || []).join("\n")}</div>` : "";
+
+      return `<tr>
+        <td>${f.container_type}</td>
+        <td>${f.container_name}</td>
+        <td>${(f.template_stacks || []).join(", ")}</td>
+        <td>${f.has_portal ? "yes" : "no"}</td>
+        <td>${f.has_gateway ? "yes" : "no"}</td>
+        <td>${fw}</td>
+        <td>${details}${xpHtml}</td>
+      </tr>`;
+    }).join("");
+
+    const meta = `<div class="card">
+      <div class="small">
+        Matched portal containers: <code>global-protect-portal</code>, <code>portal</code><br/>
+        Matched gateway containers: <code>global-protect-gateway</code>, <code>gateway</code><br/>
+        Firewalls are shown as serial numbers. They are derived from <code>template-stack</code> device lists when present, and from <code>mgt-config/devices</code> assignments.
+      </div>
+    </div>`;
+
+    $results.innerHTML = meta + `
+      <div class="card">
+        <table>
+          <thead>
+            <tr>
+              <th>Type</th>
+              <th>Container</th>
+              <th>Template Stack</th>
+              <th>Portal</th>
+              <th>Gateway</th>
+              <th>Firewalls</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+  }
+
+  $file.addEventListener("change", async () => {
+    const f = $file.files && $file.files[0];
+    loadedXmlText = null;
+    lastFindings = [];
+    $dlCsv.disabled = true;
+    $dlJson.disabled = true;
+
+    if (!f) {
+      $run.disabled = true;
+      setStatus("No file selected.");
+      return;
+    }
+    $run.disabled = false;
+    setStatus(`Selected: ${f.name} (${Math.round(f.size/1024/1024*10)/10} MB)`);
+    loadedXmlFilename = f.name;
+    loadedXmlText = await f.text();
+  });
+
+  $run.addEventListener("click", () => {
+    if (!loadedXmlText) return;
+    try {
+      setStatus("Scanning…");
+      const opts = {
+        includeStacks: $includeStacks.checked,
+        includeUnnamed: $includeUnnamed.checked,
+        showXPaths: $showXPaths.checked
+      };
+      const findings = scanXml(loadedXmlText, opts);
+      lastFindings = findings;
+      render(findings, opts);
+      $dlCsv.disabled = !findings.length;
+      $dlJson.disabled = !findings.length;
+      setStatus(`Done. Found ${findings.length} matching container(s).`, "ok");
+    } catch (e) {
+      console.error(e);
+      $results.innerHTML = `<div class="card"><div class="err">Error:</div><div class="mono small">${String(e.message || e)}</div></div>`;
+      setStatus("Failed.", "err");
+      $dlCsv.disabled = true;
+      $dlJson.disabled = true;
+    }
+  });
+
+  $dlCsv.addEventListener("click", () => {
+    if (!lastFindings.length) return;
+    const base = loadedXmlFilename ? ("GP-enabled-" + loadedXmlFilename.replace(/\.xml$/i, "")) : "GP-enabled-output";
+    downloadText(base + ".csv", toCsv(lastFindings), "text/csv;charset=utf-8");
+  });
+
+  $dlJson.addEventListener("click", () => {
+    if (!lastFindings.length) return;
+    const base = loadedXmlFilename ? ("GP-enabled-" + loadedXmlFilename.replace(/\.xml$/i, "")) : "GP-enabled-output";
+    downloadText(base + ".json", JSON.stringify(lastFindings, null, 2), "application/json;charset=utf-8");
+  });
+
+})();
+</script>
+</body>
+</html>
